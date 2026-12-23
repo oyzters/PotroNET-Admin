@@ -1,131 +1,108 @@
-import { useEffect, useState, useCallback } from 'react';
-import { useAuth } from '@/contexts/AuthContext';
-import { api } from '@/lib/api';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Badge } from '@/components/ui/badge';
+import { useState } from 'react';
+import { CircleCheckIcon } from 'lucide-react';
+import type { ModerationCategory } from '@/components/moderation/categories';
+import { ModerationModal } from '@/components/moderation/ModerationModal';
+import { removable, REPORT_TYPES, type Report } from '@/components/moderation/reports';
+import { WarnUserModal } from '@/components/moderation/WarnUserModal';
 import { Button } from '@/components/ui/button';
-import {
-    AlertTriangleIcon, UserIcon, FileTextIcon, StarIcon,
-    CheckCircleIcon, XCircleIcon, EyeIcon,
-} from 'lucide-react';
+import { EmptyState } from '@/components/ui/EmptyState';
+import { PagedList } from '@/components/ui/PagedList';
+import { PageHeader } from '@/components/ui/PageHeader';
+import { Tabs } from '@/components/ui/Tabs';
+import { useAuth } from '@/contexts/AuthContext';
+import { useToast } from '@/contexts/ToastContext';
+import { useOverview } from '@/hooks/useOverview';
+import { usePagedList } from '@/hooks/usePagedList';
+import { api } from '@/lib/api';
+import { APP_URL } from '@/lib/app';
+import { fullDate, timeAgo } from '@/lib/time';
 
-interface Reporter { id: string; full_name: string; email: string }
-interface Report {
-    id: string; report_type: string; target_id: string; reason: string;
-    description: string; status: string; created_at: string; reporter: Reporter;
-}
-interface ReportsResponse {
-    reports: Report[];
-    pagination: { page: number; limit: number; total: number; totalPages: number };
-}
-
-const STATUS_COLORS: Record<string, string> = {
-    pending: 'bg-amber-500/20 text-amber-700 dark:text-amber-400',
-    reviewed: 'bg-blue-500/20 text-blue-700 dark:text-blue-400',
-    resolved: 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-400',
-    dismissed: 'bg-muted text-muted-foreground',
-};
-const STATUS_LABELS: Record<string, string> = { pending: 'Pendiente', reviewed: 'Revisado', resolved: 'Resuelto', dismissed: 'Descartado' };
-const TYPE_ICONS: Record<string, typeof AlertTriangleIcon> = { publication: FileTextIcon, user: UserIcon, review: StarIcon };
+const EMPTY = { pending: 'Todo revisado', resolved: 'Aún no hay reportes atendidos', dismissed: 'Aún no hay reportes descartados' };
+type Status = keyof typeof EMPTY;
 
 export function ReportsPage() {
     const { session } = useAuth();
-    const [reports, setReports] = useState<Report[]>([]);
-    const [loading, setLoading] = useState(true);
-    const [statusFilter, setStatusFilter] = useState('pending');
-    const [page, setPage] = useState(1);
-    const [totalPages, setTotalPages] = useState(1);
+    const toast = useToast();
+    const { stats, refresh } = useOverview();
+    const token = session?.access_token;
+    const [status, setStatus] = useState<Status>('pending');
+    const [acting, setActing] = useState<{ kind: 'remove' | 'warn'; report: Report } | null>(null);
+    const [saving, setSaving] = useState<string | null>(null);
+    const list = usePagedList<Report>(`/moderation/reports?status=${status}`, 'reports');
 
-    const fetchReports = useCallback(async () => {
-        if (!session?.access_token) return;
-        setLoading(true);
+    const resolve = async (report: Report, next: 'resolved' | 'dismissed') => {
+        setSaving(report.id);
         try {
-            const params = new URLSearchParams({ page: String(page), limit: '20' });
-            if (statusFilter) params.set('status', statusFilter);
-            const data = await api<ReportsResponse>(`/admin/reports?${params}`, { token: session.access_token });
-            setReports(data.reports);
-            setTotalPages(data.pagination.totalPages);
-        } catch { /* silent */ } finally { setLoading(false); }
-    }, [session?.access_token, page, statusFilter]);
-
-    useEffect(() => { fetchReports(); }, [fetchReports]);
-
-    const handleAction = async (reportId: string, status: string) => {
-        if (!session?.access_token) return;
-        try {
-            await api('/admin/reports', { method: 'PATCH', token: session.access_token, body: JSON.stringify({ report_id: reportId, status }) });
-            fetchReports();
-        } catch { /* silent */ }
+            await api(`/moderation/reports/${report.id}`, { method: 'PATCH', token, body: JSON.stringify({ status: next }) });
+            list.remove(report.id);
+            refresh();
+        } catch (e) {
+            toast.error(e instanceof Error ? e.message : 'No se pudo guardar');
+        } finally {
+            setSaving(null);
+        }
+    };
+    const remove = async (category: ModerationCategory, reason: string) => {
+        const { report } = acting!;
+        await api(`/moderation/${removable(report.report_type)!.path}/${report.target_id}/remove`, { method: 'POST', token, body: JSON.stringify({ category, reason }) });
+        // La API ya atendió todos los reportes sobre lo mismo
+        list.reload();
+        refresh();
+        toast.success('Contenido retirado');
+    };
+    const warn = async (category: ModerationCategory, message: string) => {
+        const { report } = acting!;
+        await api(`/moderation/users/${report.target!.author!.id}/warn`, { method: 'POST', token, body: JSON.stringify({ category, message }) });
+        toast.success('Advertencia enviada');
+        await resolve(report, 'resolved');
     };
 
     return (
-        <div className="space-y-6">
-            <div>
-                <h1 className="text-2xl font-bold">Reportes</h1>
-                <p className="text-sm text-muted-foreground">Gestiona los reportes de usuarios</p>
+        <>
+            <PageHeader title="Reportes" description="Lo que la comunidad marcó como un problema." />
+            <Tabs label="Estado de los reportes" value={status} onChange={setStatus} tabs={[
+                { id: 'pending', label: 'Por revisar', count: stats?.pendingReports },
+                { id: 'resolved', label: 'Atendidos' },
+                { id: 'dismissed', label: 'Descartados' },
+            ]} />
+            <div role="tabpanel" id={`panel-${status}`} aria-labelledby={`tab-${status}`}>
+                <PagedList list={list} label="Reportes" empty={<EmptyState icon={CircleCheckIcon} title={EMPTY[status]} />}>
+                    {report => (
+                        <li key={report.id} className="border-b px-4 py-5 lg:px-8">
+                            <p className="font-semibold">{report.reason}</p>
+                            <p className="text-sm text-muted-foreground">
+                                {REPORT_TYPES[report.report_type]}{report.reporter && ` · reportó ${report.reporter.full_name}`} · <time dateTime={report.created_at} title={fullDate(report.created_at)}>{timeAgo(report.created_at)}</time>
+                            </p>
+                            {report.description && <p className="mt-2 [overflow-wrap:anywhere]">{report.description}</p>}
+                            <Target target={report.target} />
+                            {status === 'pending' ? (
+                                <div className="mt-3 flex flex-wrap gap-1.5 *:px-3">
+                                    {report.target && removable(report.report_type) && <Button size="sm" variant="destructive" onClick={() => setActing({ kind: 'remove', report })}>Retirar</Button>}
+                                    {report.target?.author && <Button size="sm" variant="outline" onClick={() => setActing({ kind: 'warn', report })}>Advertir</Button>}
+                                    <Button size="sm" variant="outline" disabled={saving === report.id} onClick={() => resolve(report, 'resolved')}>Atendido</Button>
+                                    <Button size="sm" variant="ghost" disabled={saving === report.id} onClick={() => resolve(report, 'dismissed')}>Descartar</Button>
+                                </div>
+                            ) : report.resolution_note && <p className="mt-2 text-sm text-muted-foreground">{report.resolution_note}</p>}
+                        </li>
+                    )}
+                </PagedList>
             </div>
+            {acting?.kind === 'remove' && <ModerationModal isOpen onClose={() => setActing(null)} onConfirm={remove} kind={removable(acting.report.report_type)!.kind} contentPreview={acting.report.target?.text ?? ''} authorName={acting.report.target?.author?.full_name ?? 'Quien la escribió'} />}
+            {acting?.kind === 'warn' && <WarnUserModal isOpen onClose={() => setActing(null)} onConfirm={warn} userName={acting.report.target?.author?.full_name ?? ''} />}
+        </>
+    );
+}
 
-            <div className="flex gap-2">
-                {['pending', 'reviewed', 'resolved', 'dismissed'].map(s => (
-                    <Button key={s} variant={statusFilter === s ? 'default' : 'outline'} size="sm" onClick={() => { setStatusFilter(s); setPage(1); }}>
-                        {STATUS_LABELS[s]}
-                    </Button>
-                ))}
-            </div>
-
-            {loading ? (
-                <div className="flex justify-center py-12"><div className="h-8 w-8 animate-spin rounded-full border-4 border-primary border-t-transparent" /></div>
-            ) : reports.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-border py-16 text-center">
-                    <AlertTriangleIcon className="mx-auto h-12 w-12 text-muted-foreground/30" />
-                    <p className="mt-4 text-muted-foreground">No hay reportes {STATUS_LABELS[statusFilter]?.toLowerCase()}</p>
-                </div>
-            ) : (
-                <div className="space-y-3">
-                    {reports.map(r => {
-                        const Icon = TYPE_ICONS[r.report_type] || AlertTriangleIcon;
-                        return (
-                            <Card key={r.id}>
-                                <CardContent className="py-4">
-                                    <div className="flex items-start gap-4">
-                                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-destructive/10">
-                                            <Icon className="h-5 w-5 text-destructive" />
-                                        </div>
-                                        <div className="flex-1 min-w-0">
-                                            <div className="flex items-center gap-2 flex-wrap">
-                                                <Badge variant="secondary">{r.report_type}</Badge>
-                                                <Badge className={STATUS_COLORS[r.status]}>{STATUS_LABELS[r.status]}</Badge>
-                                            </div>
-                                            <p className="mt-2 text-sm font-medium">{r.reason}</p>
-                                            {r.description && <p className="mt-1 text-xs text-muted-foreground">{r.description}</p>}
-                                            <div className="mt-2 flex items-center gap-4 text-xs text-muted-foreground">
-                                                <span>Por: {r.reporter?.full_name}</span>
-                                                <span>ID: {r.target_id.slice(0, 8)}...</span>
-                                                <span>{new Date(r.created_at).toLocaleDateString('es-MX')}</span>
-                                            </div>
-                                        </div>
-                                        {r.status === 'pending' && (
-                                            <div className="flex gap-1">
-                                                <Button variant="outline" size="sm" onClick={() => handleAction(r.id, 'reviewed')}><EyeIcon className="h-3 w-3" /></Button>
-                                                <Button variant="outline" size="sm" onClick={() => handleAction(r.id, 'resolved')}><CheckCircleIcon className="h-3 w-3 text-emerald-500" /></Button>
-                                                <Button variant="ghost" size="sm" onClick={() => handleAction(r.id, 'dismissed')}><XCircleIcon className="h-3 w-3 text-red-400" /></Button>
-                                            </div>
-                                        )}
-                                    </div>
-                                </CardContent>
-                            </Card>
-                        );
-                    })}
-                </div>
-            )}
-
-            {totalPages > 1 && (
-                <div className="flex justify-center gap-2 pt-4">
-                    <Button variant="outline" size="sm" disabled={page === 1} onClick={() => setPage(page - 1)}>Anterior</Button>
-                    <span className="flex items-center text-sm text-muted-foreground">{page} / {totalPages}</span>
-                    <Button variant="outline" size="sm" disabled={page === totalPages} onClick={() => setPage(page + 1)}>Siguiente</Button>
-                </div>
-            )}
-        </div>
+function Target({ target }: { target: Report['target'] }) {
+    if (!target) return <p className="mt-3 max-w-2xl rounded-xl bg-muted p-3 text-sm text-muted-foreground">Lo que se reportó ya no existe.</p>;
+    const photo = target.media.find(m => m.type === 'image');
+    return (
+        <a href={APP_URL + (target.path ?? '')} target="_blank" rel="noreferrer" className="mt-3 flex max-w-2xl gap-3 rounded-xl border p-3 transition-colors hover:bg-accent">
+            {photo && <img src={photo.url} alt="" className="size-16 shrink-0 rounded-lg object-cover" />}
+            <span className="min-w-0">
+                {target.author && <span className="block font-medium">{target.author.full_name}</span>}
+                <span className="line-clamp-4 text-sm [overflow-wrap:anywhere]">{target.text || (target.media.length ? 'Sin texto, solo archivos' : 'Sin texto')}</span>
+            </span>
+        </a>
     );
 }
