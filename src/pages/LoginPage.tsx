@@ -1,5 +1,5 @@
 import { useState, useEffect, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { ShieldIcon, LogInIcon, ShieldAlertIcon } from 'lucide-react';
 
@@ -126,6 +126,12 @@ export function LoginPage() {
                     <p className="text-center text-xs text-muted-foreground">
                         Solo cuentas con rol <strong>Sudo</strong> tienen acceso
                     </p>
+                    <Link
+                        to="/forgot-password"
+                        className="block text-center text-xs text-muted-foreground hover:text-primary"
+                    >
+                        ¿Olvidaste tu contraseña?
+                    </Link>
                 </form>
             </div>
         </div>
