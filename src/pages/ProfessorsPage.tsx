@@ -1,13 +1,20 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { GraduationCapIcon, PencilIcon, PlusIcon, StarIcon } from 'lucide-react';
+import { ProfessorSheet, type ProfessorForm } from '@/components/ProfessorSheet';
+import { Button } from '@/components/ui/button';
+import { EmptyState } from '@/components/ui/EmptyState';
+import { PagedList } from '@/components/ui/PagedList';
+import { PageHeader } from '@/components/ui/PageHeader';
+import { SearchField } from '@/components/ui/SearchField';
+import { Tabs } from '@/components/ui/Tabs';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/contexts/ToastContext';
+import { useDebounced } from '@/hooks/useDebounced';
+import { useOverview } from '@/hooks/useOverview';
+import { usePagedList } from '@/hooks/usePagedList';
 import { api } from '@/lib/api';
-import {
-    PlusIcon, SearchIcon, PencilIcon, Trash2Icon, CheckIcon, XIcon,
-    StarIcon, GraduationCapIcon, SparklesIcon,
-} from 'lucide-react';
-
-interface Career { id: string; name: string }
+import { fullDate, timeAgo } from '@/lib/time';
 
 interface Professor {
     id: string;
@@ -15,483 +22,192 @@ interface Professor {
     email: string | null;
     department: string | null;
     career_id: string | null;
-    avg_rating: number | null;
-    total_reviews: number | null;
+    avg_rating: number;
+    total_reviews: number;
     is_approved: boolean;
     nickname: string | null;
-    career?: Career | null;
+    career: { id: string; name: string } | null;
 }
-
-interface NicknameSuggestion {
+interface Request {
     id: string;
-    professor_id: string;
-    nickname: string;
-    status: 'pending' | 'approved' | 'rejected';
+    professor_name: string;
+    department: string | null;
+    career_id: string | null;
+    reason: string | null;
+    nickname: string | null;
     created_at: string;
-    professor?: { id: string; full_name: string; nickname: string | null } | null;
-    suggester?: { id: string; full_name: string } | null;
+    requester: { full_name: string } | null;
+    career: { name: string } | null;
 }
+interface Suggestion { id: string; nickname: string; created_at: string; professor: { full_name: string; nickname: string | null } | null; suggester: { full_name: string } | null }
 
-interface ProfessorsResponse {
-    professors: Professor[];
-    pagination: { page: number; limit: number; total: number; totalPages: number };
-}
-
-const EMPTY_FORM = { full_name: '', email: '', department: '', career_id: '', is_approved: true, nickname: '' };
+const TABS = ['list', 'requests', 'nicknames'] as const;
+type Tab = typeof TABS[number];
 
 export function ProfessorsPage() {
+    const { stats } = useOverview();
+    const [params, setParams] = useSearchParams();
+    const tab = TABS.find(t => t === params.get('tab')) ?? 'list';
+    return (
+        <>
+            <PageHeader title="Profesores" description="El catálogo que la comunidad reseña." />
+            <Tabs<Tab> label="Profesores" value={tab} onChange={next => setParams(next === 'list' ? {} : { tab: next }, { replace: true })} tabs={[
+                { id: 'list', label: 'Catálogo' },
+                { id: 'requests', label: 'Pedidos', count: stats?.pendingProfessorRequests || null },
+                { id: 'nicknames', label: 'Apodos', count: stats?.pendingNicknames || null },
+            ]} />
+            <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`}>
+                {tab === 'list' && <Catalog />}
+                {tab === 'requests' && <Requests />}
+                {tab === 'nicknames' && <Nicknames />}
+            </div>
+        </>
+    );
+}
+
+const toForm = (p: Professor): ProfessorForm => ({ full_name: p.full_name, nickname: p.nickname ?? '', career_id: p.career_id ?? '', department: p.department ?? '', email: p.email ?? '', is_approved: p.is_approved });
+
+function Catalog() {
     const { session } = useAuth();
     const toast = useToast();
-    const [professors, setProfessors] = useState<Professor[]>([]);
-    const [careers, setCareers] = useState<Career[]>([]);
-    const [loading, setLoading] = useState(true);
+    const { refresh } = useOverview();
+    const token = session?.access_token;
     const [search, setSearch] = useState('');
-    const [page, setPage] = useState(1);
-    const [totalPages, setTotalPages] = useState(1);
-    const [total, setTotal] = useState(0);
+    const term = useDebounced(search.trim());
+    const [editing, setEditing] = useState<Professor | 'new' | null>(null);
+    const list = usePagedList<Professor>(`/admin/professors?limit=30${term ? `&search=${encodeURIComponent(term)}` : ''}`, 'professors');
+    const current = editing !== 'new' ? editing : null;
 
-    const [showNew, setShowNew] = useState(false);
-    const [newForm, setNewForm] = useState(EMPTY_FORM);
-    const [editingId, setEditingId] = useState<string | null>(null);
-    const [editForm, setEditForm] = useState(EMPTY_FORM);
-    const [saving, setSaving] = useState(false);
-    const [pendingDelete, setPendingDelete] = useState<string | null>(null);
-
-    const [suggestions, setSuggestions] = useState<NicknameSuggestion[]>([]);
-    const [suggestionsLoading, setSuggestionsLoading] = useState(false);
-    const [processingSuggestionId, setProcessingSuggestionId] = useState<string | null>(null);
-
-    const fetchSuggestions = useCallback(async () => {
-        if (!session?.access_token) return;
-        setSuggestionsLoading(true);
-        try {
-            const data = await api<{ suggestions: NicknameSuggestion[] }>('/admin/nickname-suggestions?status=pending', { token: session.access_token });
-            setSuggestions(data.suggestions);
-        } catch (e) {
-            toast.error(e instanceof Error ? e.message : 'No se pudieron cargar sugerencias');
-        } finally { setSuggestionsLoading(false); }
-    }, [session?.access_token, toast]);
-
-    useEffect(() => { fetchSuggestions(); }, [fetchSuggestions]);
-
-    const handleSuggestionAction = async (id: string, action: 'approve' | 'reject') => {
-        if (!session?.access_token) return;
-        setProcessingSuggestionId(id);
-        try {
-            await api('/admin/nickname-suggestions', {
-                method: 'PATCH', token: session.access_token,
-                body: JSON.stringify({ id, action }),
-            });
-            setSuggestions(prev => prev.filter(s => s.id !== id));
-            toast.success(action === 'approve' ? 'Apodo aprobado' : 'Sugerencia rechazada');
-            if (action === 'approve') fetchProfessors();
-        } catch (e) {
-            toast.error(e instanceof Error ? e.message : 'Error al procesar sugerencia');
-        } finally { setProcessingSuggestionId(null); }
+    const save = async (form: ProfessorForm) => {
+        const { professor } = await api<{ professor: Professor }>('/admin/professors', { method: current ? 'PATCH' : 'POST', token, body: JSON.stringify({ id: current?.id, ...form }) });
+        if (current) list.update(professor.id, professor); else list.reload();
+        refresh();
+        toast.success(current ? 'Cambios guardados' : 'Profesor agregado');
+    };
+    const remove = async () => {
+        await api(`/admin/professors?id=${current!.id}`, { method: 'DELETE', token });
+        list.remove(current!.id);
+        refresh();
+        toast.success('Profesor eliminado');
     };
 
-    const fetchProfessors = useCallback(async () => {
-        if (!session?.access_token) return;
-        setLoading(true);
-        try {
-            const params = new URLSearchParams({ page: String(page), limit: '20' });
-            if (search.trim()) params.set('search', search.trim());
-            const data = await api<ProfessorsResponse>(`/admin/professors?${params}`, { token: session.access_token });
-            setProfessors(data.professors);
-            setTotalPages(data.pagination.totalPages);
-            setTotal(data.pagination.total);
-        } catch (e) {
-            toast.error(e instanceof Error ? e.message : 'No se pudieron cargar los profesores');
-        } finally { setLoading(false); }
-    }, [session?.access_token, page, search, toast]);
+    return (
+        <>
+            <div className="flex gap-3 border-b px-4 py-4 lg:px-8">
+                <div className="min-w-0 flex-1"><SearchField value={search} onChange={setSearch} label="Buscar por nombre o apodo" /></div>
+                <Button size="lg" onClick={() => setEditing('new')}><PlusIcon />Agregar</Button>
+            </div>
+            <PagedList list={list} label="Profesores" empty={<EmptyState icon={GraduationCapIcon} title={term ? 'Sin resultados' : 'Aún no hay profesores'} />}>
+                {p => (
+                    <li key={p.id} className="flex items-center gap-3 border-b px-4 py-3 lg:px-8">
+                        <div className="min-w-0 flex-1">
+                            <p className="font-medium">{p.full_name}{p.nickname && <span className="font-normal text-muted-foreground"> «{p.nickname}»</span>}{!p.is_approved && <span className="ml-2 rounded-md bg-secondary px-1.5 py-0.5 text-xs font-medium">Oculto</span>}</p>
+                            <p className="truncate text-sm text-muted-foreground">{[p.career?.name, p.department].filter(Boolean).join(' · ') || 'Sin carrera'}</p>
+                        </div>
+                        <p className="flex shrink-0 items-center gap-1 text-sm tabular-nums">
+                            {p.total_reviews > 0 ? <><StarIcon className="size-4 fill-rating text-rating" aria-hidden="true" /><span className="font-semibold">{Number(p.avg_rating).toFixed(1)}</span><span className="text-muted-foreground">({p.total_reviews})</span></> : <span className="text-muted-foreground">Sin reseñas</span>}
+                        </p>
+                        <Button variant="ghost" size="icon-lg" aria-label={`Editar a ${p.full_name}`} onClick={() => setEditing(p)}><PencilIcon /></Button>
+                    </li>
+                )}
+            </PagedList>
+            {editing && (
+                <ProfessorSheet
+                    title={current ? 'Editar profesor' : 'Agregar profesor'} submitLabel="Guardar" initial={current ? toForm(current) : undefined} onClose={() => setEditing(null)} onSubmit={save}
+                    onDelete={current ? remove : undefined} reviews={current?.total_reviews}
+                />
+            )}
+        </>
+    );
+}
 
-    useEffect(() => { fetchProfessors(); }, [fetchProfessors]);
+function Requests() {
+    const { session } = useAuth();
+    const toast = useToast();
+    const { refresh } = useOverview();
+    const token = session?.access_token;
+    const [approving, setApproving] = useState<Request | null>(null);
+    const [saving, setSaving] = useState<string | null>(null);
+    const list = usePagedList<Request>('/admin/professor-requests?status=pending', 'requests');
 
-    useEffect(() => {
-        if (!session?.access_token) return;
-        api<{ careers: Career[] }>('/careers', { token: session.access_token })
-            .then(d => setCareers(d.careers))
-            .catch(() => {});
-    }, [session?.access_token]);
-
-    const handleCreate = async () => {
-        if (!session?.access_token || !newForm.full_name.trim()) return;
-        setSaving(true);
-        try {
-            await api('/admin/professors', {
-                method: 'POST',
-                token: session.access_token,
-                body: JSON.stringify(newForm),
-            });
-            setNewForm(EMPTY_FORM);
-            setShowNew(false);
-            toast.success('Profesor agregado');
-            fetchProfessors();
-        } catch (e) {
-            toast.error(e instanceof Error ? e.message : 'Error al agregar');
-        } finally { setSaving(false); }
+    const answer = async (request: Request, body: object) => {
+        await api('/admin/professor-requests', { method: 'PATCH', token, body: JSON.stringify({ request_id: request.id, ...body }) });
+        list.remove(request.id);
+        refresh();
     };
-
-    const handleStartEdit = (p: Professor) => {
-        setEditingId(p.id);
-        setEditForm({
-            full_name: p.full_name,
-            email: p.email || '',
-            department: p.department || '',
-            career_id: p.career_id || '',
-            is_approved: p.is_approved,
-            nickname: p.nickname || '',
-        });
-    };
-
-    const handleSaveEdit = async () => {
-        if (!session?.access_token || !editingId) return;
-        setSaving(true);
+    const reject = async (request: Request) => {
+        setSaving(request.id);
         try {
-            await api('/admin/professors', {
-                method: 'PATCH',
-                token: session.access_token,
-                body: JSON.stringify({ id: editingId, ...editForm }),
-            });
-            setEditingId(null);
-            toast.success('Profesor actualizado');
-            fetchProfessors();
+            await answer(request, { status: 'rejected' });
         } catch (e) {
-            toast.error(e instanceof Error ? e.message : 'Error al guardar');
-        } finally { setSaving(false); }
-    };
-
-    const handleDelete = async (id: string) => {
-        if (!session?.access_token) return;
-        if (pendingDelete !== id) {
-            setPendingDelete(id);
-            window.setTimeout(() => setPendingDelete((c) => c === id ? null : c), 4000);
-            return;
-        }
-        try {
-            await api(`/admin/professors?id=${id}`, { method: 'DELETE', token: session.access_token });
-            setProfessors(prev => prev.filter(p => p.id !== id));
-            setTotal(t => t - 1);
-            setPendingDelete(null);
-            toast.success('Profesor eliminado');
-        } catch (e) {
-            toast.error(e instanceof Error ? e.message : 'Error al eliminar');
+            toast.error(e instanceof Error ? e.message : 'No se pudo guardar');
+        } finally {
+            setSaving(null);
         }
     };
 
     return (
-        <div className="space-y-6">
-            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-                <div>
-                    <h1 className="text-2xl font-bold">Profesores</h1>
-                    <p className="text-sm text-muted-foreground">{total} profesores registrados</p>
-                </div>
-
-                <div className="flex items-center gap-3 w-full sm:w-auto">
-                    <div className="relative flex-1 sm:w-64">
-                        <SearchIcon className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                        <input
-                            type="text"
-                            value={search}
-                            onChange={e => { setSearch(e.target.value); setPage(1); }}
-                            placeholder="Buscar por nombre..."
-                            className="w-full rounded-lg border border-border bg-background py-2 pl-9 pr-4 text-sm outline-none focus:border-primary"
-                        />
-                    </div>
-                    <button
-                        onClick={() => { setShowNew(true); setNewForm(EMPTY_FORM); }}
-                        className="flex items-center gap-1.5 rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 whitespace-nowrap"
-                    >
-                        <PlusIcon className="h-4 w-4" />
-                        Nuevo
-                    </button>
-                </div>
-            </div>
-
-            {(suggestionsLoading || suggestions.length > 0) && (
-                <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4">
-                    <div className="flex items-center gap-2 mb-3">
-                        <SparklesIcon className="h-4 w-4 text-amber-500" />
-                        <h3 className="text-sm font-semibold">Apodos sugeridos ({suggestions.length})</h3>
-                    </div>
-                    {suggestionsLoading ? (
-                        <p className="text-xs text-muted-foreground">Cargando…</p>
-                    ) : (
-                        <div className="space-y-2">
-                            {suggestions.map(s => {
-                                const processing = processingSuggestionId === s.id;
-                                return (
-                                    <div key={s.id} className="flex items-center justify-between gap-3 rounded-lg border border-border bg-background px-3 py-2">
-                                        <div className="min-w-0 flex-1">
-                                            <p className="text-sm">
-                                                <span className="font-semibold">{s.professor?.full_name || '—'}</span>
-                                                {s.professor?.nickname && (
-                                                    <span className="ml-2 text-xs text-muted-foreground">(actual: {s.professor.nickname})</span>
-                                                )}
-                                            </p>
-                                            <p className="text-xs text-muted-foreground">
-                                                Sugerido: <span className="font-semibold text-primary">{s.nickname}</span>
-                                                {s.suggester?.full_name && <span className="ml-2">por {s.suggester.full_name}</span>}
-                                            </p>
-                                        </div>
-                                        <div className="flex gap-1.5 shrink-0">
-                                            <button
-                                                onClick={() => handleSuggestionAction(s.id, 'approve')}
-                                                disabled={processing}
-                                                className="rounded p-1.5 text-emerald-500 hover:bg-emerald-500/10 disabled:opacity-40"
-                                                title="Aprobar y aplicar"
-                                            >
-                                                <CheckIcon className="h-4 w-4" />
-                                            </button>
-                                            <button
-                                                onClick={() => handleSuggestionAction(s.id, 'reject')}
-                                                disabled={processing}
-                                                className="rounded p-1.5 text-red-500 hover:bg-red-500/10 disabled:opacity-40"
-                                                title="Rechazar"
-                                            >
-                                                <XIcon className="h-4 w-4" />
-                                            </button>
-                                        </div>
-                                    </div>
-                                );
-                            })}
+        <>
+            <PagedList list={list} label="Profesores pedidos" empty={<EmptyState icon={GraduationCapIcon} title="Nada pendiente" description="Aquí llegan los profesores que la comunidad pide agregar." />}>
+                {request => (
+                    <li key={request.id} className="border-b px-4 py-4 lg:px-8">
+                        <p className="font-medium">{request.professor_name}{request.nickname && <span className="font-normal text-muted-foreground"> «{request.nickname}»</span>}</p>
+                        <p className="text-sm text-muted-foreground">{[request.career?.name, request.department].filter(Boolean).join(' · ') || 'Sin carrera'}</p>
+                        {request.reason && <p className="mt-2 max-w-2xl [overflow-wrap:anywhere]">{request.reason}</p>}
+                        <p className="mt-1 text-sm text-muted-foreground">Lo pidió {request.requester?.full_name ?? 'alguien que ya no está'} · <time dateTime={request.created_at} title={fullDate(request.created_at)}>{timeAgo(request.created_at)}</time></p>
+                        <div className="mt-3 flex gap-2">
+                            <Button size="sm" onClick={() => setApproving(request)}>Revisar y agregar</Button>
+                            <Button size="sm" variant="ghost" disabled={saving === request.id} onClick={() => reject(request)}>Rechazar</Button>
                         </div>
-                    )}
-                </div>
-            )}
-
-            {showNew && (
-                <div className="rounded-xl border border-primary/30 bg-primary/5 p-4 space-y-3">
-                    <div className="flex items-center justify-between">
-                        <h3 className="text-sm font-semibold">Nuevo profesor</h3>
-                        <button onClick={() => { setShowNew(false); setNewForm(EMPTY_FORM); }} className="text-muted-foreground hover:text-foreground">
-                            <XIcon className="h-4 w-4" />
-                        </button>
-                    </div>
-                    <div className="grid gap-3 sm:grid-cols-2">
-                        <input
-                            autoFocus
-                            placeholder="Nombre completo *"
-                            value={newForm.full_name}
-                            onChange={e => setNewForm(f => ({ ...f, full_name: e.target.value }))}
-                            className="rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none focus:border-primary"
-                        />
-                        <input
-                            placeholder="Correo (opcional)"
-                            value={newForm.email}
-                            onChange={e => setNewForm(f => ({ ...f, email: e.target.value }))}
-                            className="rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none focus:border-primary"
-                        />
-                        <input
-                            placeholder="Departamento"
-                            value={newForm.department}
-                            onChange={e => setNewForm(f => ({ ...f, department: e.target.value }))}
-                            className="rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none focus:border-primary"
-                        />
-                        <select
-                            value={newForm.career_id}
-                            onChange={e => setNewForm(f => ({ ...f, career_id: e.target.value }))}
-                            className="rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none focus:border-primary"
-                        >
-                            <option value="">Sin carrera</option>
-                            {careers.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                        </select>
-                        <input
-                            placeholder='Apodo (opcional, ej: "El Terminator")'
-                            value={newForm.nickname}
-                            maxLength={40}
-                            onChange={e => setNewForm(f => ({ ...f, nickname: e.target.value }))}
-                            className="rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none focus:border-primary sm:col-span-2"
-                        />
-                    </div>
-                    <div className="flex items-center justify-between">
-                        <label className="flex items-center gap-2 text-sm">
-                            <input
-                                type="checkbox"
-                                checked={newForm.is_approved}
-                                onChange={e => setNewForm(f => ({ ...f, is_approved: e.target.checked }))}
-                            />
-                            Aprobado
-                        </label>
-                        <button
-                            onClick={handleCreate}
-                            disabled={saving || !newForm.full_name.trim()}
-                            className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-                        >
-                            Crear profesor
-                        </button>
-                    </div>
-                </div>
-            )}
-
-            <div className="overflow-hidden rounded-xl border border-border bg-card">
-                <table className="w-full">
-                    <thead>
-                        <tr className="border-b border-border bg-accent/30">
-                            <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground">Profesor</th>
-                            <th className="px-4 py-3 text-left text-xs font-semibold text-muted-foreground">Carrera / Departamento</th>
-                            <th className="w-24 px-4 py-3 text-left text-xs font-semibold text-muted-foreground">Rating</th>
-                            <th className="w-28 px-4 py-3 text-left text-xs font-semibold text-muted-foreground">Estado</th>
-                            <th className="w-32 px-4 py-3 text-left text-xs font-semibold text-muted-foreground">Acciones</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {loading ? (
-                            <tr><td colSpan={5} className="py-12 text-center">
-                                <div className="mx-auto h-6 w-6 animate-spin rounded-full border-4 border-primary border-t-transparent" />
-                            </td></tr>
-                        ) : professors.length === 0 ? (
-                            <tr><td colSpan={5} className="py-12 text-center text-sm text-muted-foreground">
-                                No hay profesores. Agrega el primero.
-                            </td></tr>
-                        ) : (
-                            professors.map(p => {
-                                const isEdit = editingId === p.id;
-                                const isPending = pendingDelete === p.id;
-                                return (
-                                    <tr key={p.id} className="group border-b border-border last:border-0 hover:bg-accent/20">
-                                        <td className="px-4 py-3">
-                                            {isEdit ? (
-                                                <div className="space-y-1.5">
-                                                    <input
-                                                        value={editForm.full_name}
-                                                        onChange={e => setEditForm(f => ({ ...f, full_name: e.target.value }))}
-                                                        className="w-full rounded border border-border bg-background px-2 py-1 text-sm outline-none focus:border-primary"
-                                                    />
-                                                    <input
-                                                        placeholder="Apodo (opcional)"
-                                                        value={editForm.nickname}
-                                                        maxLength={40}
-                                                        onChange={e => setEditForm(f => ({ ...f, nickname: e.target.value }))}
-                                                        className="w-full rounded border border-primary/30 bg-primary/5 px-2 py-1 text-xs outline-none focus:border-primary"
-                                                    />
-                                                    <input
-                                                        placeholder="Correo"
-                                                        value={editForm.email}
-                                                        onChange={e => setEditForm(f => ({ ...f, email: e.target.value }))}
-                                                        className="w-full rounded border border-border bg-background px-2 py-1 text-xs outline-none focus:border-primary"
-                                                    />
-                                                </div>
-                                            ) : (
-                                                <div>
-                                                    <p className="text-sm font-medium flex items-center gap-2 flex-wrap">
-                                                        <GraduationCapIcon className="h-4 w-4 text-muted-foreground" />
-                                                        <span>{p.full_name}</span>
-                                                        {p.nickname && (
-                                                            <span className="inline-flex items-center rounded-full bg-primary/10 border border-primary/20 px-2 py-0.5 text-[10px] font-semibold text-primary">
-                                                                {p.nickname}
-                                                            </span>
-                                                        )}
-                                                    </p>
-                                                    {p.email && <p className="text-xs text-muted-foreground">{p.email}</p>}
-                                                </div>
-                                            )}
-                                        </td>
-                                        <td className="px-4 py-3">
-                                            {isEdit ? (
-                                                <div className="space-y-1.5">
-                                                    <select
-                                                        value={editForm.career_id}
-                                                        onChange={e => setEditForm(f => ({ ...f, career_id: e.target.value }))}
-                                                        className="w-full rounded border border-border bg-background px-2 py-1 text-xs outline-none focus:border-primary"
-                                                    >
-                                                        <option value="">Sin carrera</option>
-                                                        {careers.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                                                    </select>
-                                                    <input
-                                                        placeholder="Departamento"
-                                                        value={editForm.department}
-                                                        onChange={e => setEditForm(f => ({ ...f, department: e.target.value }))}
-                                                        className="w-full rounded border border-border bg-background px-2 py-1 text-xs outline-none focus:border-primary"
-                                                    />
-                                                </div>
-                                            ) : (
-                                                <div className="text-xs text-muted-foreground">
-                                                    {p.career?.name && <p>{p.career.name}</p>}
-                                                    {p.department && <p>{p.department}</p>}
-                                                    {!p.career?.name && !p.department && <p>—</p>}
-                                                </div>
-                                            )}
-                                        </td>
-                                        <td className="px-4 py-3 text-sm">
-                                            <span className="inline-flex items-center gap-1">
-                                                <StarIcon className="h-3 w-3 text-amber-500" />
-                                                {p.avg_rating ? Number(p.avg_rating).toFixed(1) : '—'}
-                                            </span>
-                                            <span className="ml-1 text-xs text-muted-foreground">({p.total_reviews || 0})</span>
-                                        </td>
-                                        <td className="px-4 py-3">
-                                            {isEdit ? (
-                                                <label className="flex items-center gap-1.5 text-xs">
-                                                    <input
-                                                        type="checkbox"
-                                                        checked={editForm.is_approved}
-                                                        onChange={e => setEditForm(f => ({ ...f, is_approved: e.target.checked }))}
-                                                    />
-                                                    Aprobado
-                                                </label>
-                                            ) : p.is_approved ? (
-                                                <span className="inline-flex items-center rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-500">Aprobado</span>
-                                            ) : (
-                                                <span className="inline-flex items-center rounded-full bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-500">Pendiente</span>
-                                            )}
-                                        </td>
-                                        <td className="px-4 py-3">
-                                            {isEdit ? (
-                                                <div className="flex gap-1">
-                                                    <button onClick={handleSaveEdit} disabled={saving} className="rounded p-1.5 text-emerald-500 hover:bg-emerald-500/10 disabled:opacity-40">
-                                                        <CheckIcon className="h-4 w-4" />
-                                                    </button>
-                                                    <button onClick={() => setEditingId(null)} className="rounded p-1.5 text-muted-foreground hover:bg-accent">
-                                                        <XIcon className="h-4 w-4" />
-                                                    </button>
-                                                </div>
-                                            ) : isPending ? (
-                                                <button
-                                                    onClick={() => handleDelete(p.id)}
-                                                    className="rounded bg-red-500 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-600"
-                                                >
-                                                    Confirmar
-                                                </button>
-                                            ) : (
-                                                <div className="flex gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-                                                    <button onClick={() => handleStartEdit(p)} className="rounded p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground">
-                                                        <PencilIcon className="h-3.5 w-3.5" />
-                                                    </button>
-                                                    <button onClick={() => handleDelete(p.id)} className="rounded p-1.5 text-muted-foreground hover:bg-red-500/10 hover:text-red-500">
-                                                        <Trash2Icon className="h-3.5 w-3.5" />
-                                                    </button>
-                                                </div>
-                                            )}
-                                        </td>
-                                    </tr>
-                                );
-                            })
-                        )}
-                    </tbody>
-                </table>
-                {totalPages > 1 && (
-                    <div className="flex items-center justify-between border-t border-border px-4 py-3">
-                        <p className="text-xs text-muted-foreground">Página {page} de {totalPages}</p>
-                        <div className="flex gap-2">
-                            <button
-                                onClick={() => setPage(page - 1)}
-                                disabled={page === 1}
-                                className="rounded border border-border px-3 py-1.5 text-xs transition-colors hover:bg-accent disabled:opacity-50"
-                            >
-                                Anterior
-                            </button>
-                            <button
-                                onClick={() => setPage(page + 1)}
-                                disabled={page === totalPages}
-                                className="rounded border border-border px-3 py-1.5 text-xs transition-colors hover:bg-accent disabled:opacity-50"
-                            >
-                                Siguiente
-                            </button>
-                        </div>
-                    </div>
+                    </li>
                 )}
-            </div>
-        </div>
+            </PagedList>
+            {approving && (
+                <ProfessorSheet
+                    title="Agregar profesor" submitLabel="Agregar al catálogo" onClose={() => setApproving(null)}
+                    initial={{ full_name: approving.professor_name, nickname: approving.nickname ?? '', career_id: approving.career_id ?? '', department: approving.department ?? '', email: '', is_approved: true }}
+                    onSubmit={async form => { await answer(approving, { status: 'approved', ...form }); toast.success('Profesor agregado'); }}
+                />
+            )}
+        </>
+    );
+}
+
+function Nicknames() {
+    const { session } = useAuth();
+    const toast = useToast();
+    const { refresh } = useOverview();
+    const [saving, setSaving] = useState<string | null>(null);
+    const list = usePagedList<Suggestion>('/admin/nickname-suggestions?status=pending', 'suggestions');
+
+    const answer = async (suggestion: Suggestion, action: 'approve' | 'reject') => {
+        setSaving(suggestion.id);
+        try {
+            await api('/admin/nickname-suggestions', { method: 'PATCH', token: session?.access_token, body: JSON.stringify({ id: suggestion.id, action }) });
+            list.remove(suggestion.id);
+            refresh();
+            if (action === 'approve') toast.success('Apodo publicado');
+        } catch (e) {
+            toast.error(e instanceof Error ? e.message : 'No se pudo guardar');
+        } finally {
+            setSaving(null);
+        }
+    };
+
+    return (
+        <PagedList list={list} label="Apodos sugeridos" empty={<EmptyState icon={GraduationCapIcon} title="Nada pendiente" description="Aquí llegan los apodos que la comunidad sugiere." />}>
+            {s => (
+                <li key={s.id} className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-4 lg:px-8">
+                    <div className="min-w-0">
+                        <p><span className="font-semibold">«{s.nickname}»</span> para {s.professor?.full_name}</p>
+                        <p className="text-sm text-muted-foreground">{s.professor?.nickname && `Reemplaza «${s.professor.nickname}» · `}Lo sugirió {s.suggester?.full_name ?? 'alguien que ya no está'} · {timeAgo(s.created_at)}</p>
+                    </div>
+                    <div className="flex gap-2">
+                        <Button size="sm" disabled={saving === s.id} onClick={() => answer(s, 'approve')}>Publicar</Button>
+                        <Button size="sm" variant="ghost" disabled={saving === s.id} onClick={() => answer(s, 'reject')}>Rechazar</Button>
+                    </div>
+                </li>
+            )}
+        </PagedList>
     );
 }
